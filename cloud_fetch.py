@@ -48,7 +48,10 @@ import app  # noqa: E402  —— 复用本机那套抓取逻辑，别另写一�
 
 WINDOW_HOURS = 48
 DATA_FILE = pathlib.Path(os.environ.get("POE2_CLOUD_DATA") or _HERE / "data.json")
-LEAGUE = os.environ.get("POE2_LEAGUE") or "Forbidden Rites"
+# ★ v1.33：不再写死联盟。之前是 `POE2_LEAGUE or "Forbidden Rites"`，新赛季一开
+#   云端就永远在抓旧联盟 —— 客户端那边 auto_follow_latest_league 会自动切，
+#   云端这边没人管，结果本机切到新联盟后，云端补进来的还是旧联盟的行（白补）。
+LEAGUE_ENV = os.environ.get("POE2_LEAGUE", "").strip()
 
 FIELDS = ("d", "e", "c", "o", "s", "v")
 # 分源那一段只存价：挂出量/求购量只有 poe2scout 给、成交热度只有 poe.ninja 给，
@@ -214,14 +217,34 @@ def src_rows(league: str, ts: int, key: str) -> list:
     ).fetchall()
 
 
+def resolve_league() -> str:
+    """这一轮抓哪个联盟。
+
+    跟客户端 load_leagues() 同一套逻辑：显式 POE2_LEAGUE 优先（想钉死某个
+    联盟就用它），否则问 poe.ninja 的 /leagues —— 第一项是官方推荐的
+    当前挑战联盟。都拿不到才回退到 config.json 里存的那个。
+    """
+    if LEAGUE_ENV:
+        return LEAGUE_ENV
+    try:
+        leagues = [e["id"] for e in app.http_json(app.NINJA_LEAGUES, retries=2)]
+        if leagues:
+            return leagues[0]
+        print("  · 联盟列表为空，回退到配置里的联盟")
+    except Exception as exc:                                    # noqa: BLE001
+        print(f"  · 联盟列表拉取失败（{exc}），回退到配置里的联盟")
+    return app.CONFIG.get("league") or "Forbidden Rites"
+
+
 def main() -> int:
     app.setup_dirs()
     app.init_db()
+    league = resolve_league()
     with app.STATE_LOCK:
-        app.STATE["league"] = LEAGUE
+        app.STATE["league"] = league
 
-    print(f"抓取 {LEAGUE} …")
-    ts, count = app.take_snapshot(LEAGUE)
+    print(f"抓取 {league} …")
+    ts, count = app.take_snapshot(league)
 
     # 每个通货取「时间戳不超过本轮」的最新一行。
     # 为什么不能写 `WHERE ts = ?` 精确限定：v1.27.7 起本机只在值变化时才写库，
@@ -235,19 +258,27 @@ def main() -> int:
         " FROM snapshot WHERE league = ? AND ts <= ?"
         " AND (source IS NULL OR source != 'synthetic')"
         " GROUP BY currency_id",
-        (LEAGUE, ts),
+        (league, ts),
     ).fetchall()
     if not rows:
         print("  × 本轮没有取到任何行，保留原文件不动")
         return 1
 
     data = load_existing()
+    # ★ v1.33：联盟变了就重开。48h 窗口里旧联盟的行和新联盟的时间轴混在一张
+    #   列式表上，会出现「同一个下标既有旧联盟的价又有新联盟的价」——客户端
+    #   只按 payload['league'] 这个字段补，必然补进两套联盟的混杂数据。
+    #   所以这里直接弃旧账，宁可丢 48 小时历史也不能混口径。
+    if data.get("league") and data["league"] != league:
+        print(f"  · 联盟 {data['league']} → {league}，"
+              f"旧的 {len(data.get('ts') or [])} 个时间点弃用，重新开始")
+        data = {"v": 1, "ts": [], "items": {}}
     written = append_snapshot(data, rows, ts)
     # ★ 三源各自的价一起存（v1.28.0）：本机切源要用，换台机器/离线回来也要有。
     _idx = data["ts"].index(ts)
     src_written = 0
     for _key in SRC_KEYS:
-        _rows = src_rows(LEAGUE, ts, _key)
+        _rows = src_rows(league, ts, _key)
         if _rows:
             src_written += append_src(data, _rows, _key, _idx)
     dropped = prune(data)
@@ -257,7 +288,7 @@ def main() -> int:
             normalize(_sec, SRC_FIELDS, len(data["ts"]))
     data["v"] = 2
     data["generated"] = int(ts)
-    data["league"] = LEAGUE
+    data["league"] = league
     data["window_hours"] = WINDOW_HOURS
     # ⚠️ 记下「这份数据是哪个版本的 app.py 抓的」。客户端会拿它跟自己的版本比，
     #    前两段不一致就拒绝补入——免得哪次忘了把新 app.py 推到 GitHub，
@@ -281,7 +312,7 @@ def main() -> int:
     try:
         import cloud_hourly
         info = cloud_hourly.write_hourly(
-            cloud_hourly.load_existing(), rows, ts, LEAGUE)
+            cloud_hourly.load_existing(), rows, ts, league)
         hb = cloud_hourly.HOUR_FILE.stat().st_size / 1024
         print(f"  ✓ {cloud_hourly.HOUR_FILE.name} {hb:.0f} KB  "
               f"小时轴 {info['hours']} 点 / 通货 {info['items']} 个"
