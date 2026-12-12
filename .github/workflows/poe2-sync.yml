@@ -77,9 +77,9 @@ jobs:
       #      日后若引入第三方库，记得在这里补 requirements.txt 的安装步骤。
 
       - name: 抓一轮价格
-        env:
-          # 赛季换了要改这里；本机 config.json 的 league 也要同步改
-          POE2_LEAGUE: Forbidden Rites
+        # ★ v1.33 起默认不钉联盟：cloud_fetch.resolve_league() 会问 poe.ninja
+        #   拿官方推荐的当前挑战联盟（新赛季自动跟上）。想钉死某个联盟时，
+        #   在下面这行之前加一个 env: POE2_LEAGUE: <联盟名> 即可。
         run: python3 cloud_fetch.py
 
       - name: 推送到 data 分支（单 commit 强推）
