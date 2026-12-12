@@ -161,6 +161,10 @@ def normalize_hours(data: dict) -> int:
 
 
 def write_hourly(data: dict, rows, ts: int, league: str) -> dict:
+    # ★ v1.33：联盟变了就重开。这里存的是 14 天小时轴，跟主 data.json 共用
+    #   联盟字段；换联盟时旧账不清，客户端会拿到两套联盟混着的小时数据。
+    if data.get("league") and data.get("league") != league:
+        data = {"v": 1, "hours": [], "items": {}}
     data.setdefault("items", {})
     data.setdefault("hours", [])
     written = append_hour(data, rows, ts)
