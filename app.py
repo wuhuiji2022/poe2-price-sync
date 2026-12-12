@@ -4386,6 +4386,16 @@ def sync_from_cloud() -> dict:
         return {"ok": False,
                 "reason": f"云端版本 v{cloud_ver} 与本机 v{VERSION} 不一致"}
 
+    # ★ v1.33：云端抓的联盟跟本机当前联盟对不上时，一个点都不能补。
+    #   之前云端把联盟写死，本机 auto_follow 自动切到新赛季后，云端还在供
+    #   旧联盟的数据；这些行会按 payload['league'] 的联盟名写进本机库——
+    #   界面上根本看不到（界面只认 STATE['league']），纯占体积还拖慢同步。
+    cloud_lg = str(payload.get("league") or "")
+    if cloud_lg and STATE.get("league") and cloud_lg != STATE["league"]:
+        log(f"  · 云端抓的是「{cloud_lg}」，本机当前是「{STATE['league']}」，本次不补")
+        return {"ok": False,
+                "reason": f"云端联盟 {cloud_lg} 与本机 {STATE['league']} 不一致"}
+
     stamps = payload.get("ts") or []
     items = payload.get("items") or {}
     league = str(payload.get("league") or STATE.get("league") or "")
