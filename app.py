@@ -54,7 +54,13 @@ USER_AGENT = f"{APP_NAME}/{VERSION} (personal local tool)"
 
 NINJA_API = "https://poe.ninja/poe2/api/economy"
 NINJA_LEAGUES = f"{NINJA_API}/leagues"
-CN_STATIC = "https://poe.game.qq.com/api/trade2/data/static"
+# ★★ 中文名走 GGG 台服官方 static（v1.33）。原来的 CN_STATIC 是腾讯服
+#   `poe.game.qq.com/api/trade2/data/static`，2026-12 实测它**已经不吐 JSON 了**：
+#   任何 UA、直连或走代理，拿回来的都是一张 10.5KB 的登录页 HTML
+#   → `collect(CN_STATIC, "name_zh")` 每轮都在静默失败。
+#   台服这个地址跟 EN 版是同一套 schema（result → entries → id/text），673 条里
+#   648 条带繁中名（神聖石 / 混沌石 / 崇高石 / 點金石 …），直接换过去就行。
+CN_STATIC = "https://pathofexile.tw/api/trade2/data/static"
 EN_STATIC = "https://www.pathofexile.com/api/trade2/data/static"
 
 # poe2scout：POE2 专用价格 API，价格以「崇高石 = 1」计价。
@@ -2951,13 +2957,25 @@ def load_item_catalog() -> int:
         #   物品库，desc（中文说明）就被整列清成 NULL。实测 484 条说明全没了，
         #   列还在、数据全空 —— 和 v1.27.14「写侧少存一列= 读侧被顶掉」同一类事故。
         #   正确写法：UPSERT 只更新自己管的那几列，desc 原样保留。
+        #
+        # ★★ 而且每一列都要「新值为空就保留旧值」（v1.33 补）：
+        #   之前是无条件 `name_zh = excluded.name_zh`，中文源一挂（腾讯服那次）
+        #   就把库里已有的中文名整列清空，每 24 小时洗一遍。
+        #   读侧 zh_display_name() 是「拿不到中文名宁可显示英文」，
+        #   所以这种清空在界面上表现为「中文名全变英文」，很难归因到同步上。
         connection.executemany(
             "INSERT INTO item_meta (currency_id, name_en, name_zh, icon)"
             " VALUES (?, ?, ?, ?)"
             " ON CONFLICT(currency_id) DO UPDATE SET"
-            "   name_en = excluded.name_en,"
-            "   name_zh = excluded.name_zh,"
-            "   icon    = excluded.icon",
+            "   name_en = CASE WHEN excluded.name_en IS NULL"
+            "                    OR excluded.name_en = ''"
+            "               THEN item_meta.name_en ELSE excluded.name_en END,"
+            "   name_zh = CASE WHEN excluded.name_zh IS NULL"
+            "                    OR excluded.name_zh = ''"
+            "               THEN item_meta.name_zh ELSE excluded.name_zh END,"
+            "   icon    = CASE WHEN excluded.icon IS NULL"
+            "                    OR excluded.icon = ''"
+            "               THEN item_meta.icon ELSE excluded.icon END",
             [
                 (cid, rec["name_en"], rec["name_zh"], rec["icon"])
                 for cid, rec in catalog.items()
