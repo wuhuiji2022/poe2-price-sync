@@ -1122,8 +1122,11 @@ class OverlayWorker(threading.Thread):
 # scout 标称小时级刷新，取 3 小时当门槛（3 倍标称值，正常波动不会误伤）。
 # 超过门槛就整份不参与逐条取价与挂出量取值，让位给 doe / ninja。
 # 拿不到它的时间戳时不拦（保持老行为），免得缺字段反而把它一票否决。
+# ★★ v1.33：默认门槛 3h → 8h。scout 的快照（ExchangeSnapshot）是 6 小时一个点，
+#   3h 门槛会在每个快照周期后半段把它误判成过期（见 scout_snapshot_epoch 的注释）。
+#   8h = 一个完整快照周期 + 2h 余量；真停更时最多晚 8 小时发现，比误杀强。
 SCOUT_MAX_AGE_SECONDS = _clamp_int(
-    CONFIG.get("scout_max_age_seconds", 3 * 3600), 3 * 3600, 3600, 7 * 24 * 3600
+    CONFIG.get("scout_max_age_seconds", 8 * 3600), 8 * 3600, 3600, 7 * 24 * 3600
 )
 _SCOUT_LOCK = threading.Lock()
 # ★★ 长抓取专用锁（2026-09-30 加）。
@@ -1299,12 +1302,16 @@ def scout_currency_prices(league: str, *, force: bool = False) -> dict[str, floa
                 item_ids.update(sub_ids)
                 source_ts = max(source_ts, sub_ts)
 
+        snap_epoch = scout_snapshot_epoch(league)
         with _SCOUT_LOCK:
-            if source_ts:
+            if source_ts or snap_epoch:
                 info = dict(_SCOUT_SOURCE.get(league) or {})
-                info["aggregate_updated_at"] = int(source_ts)
+                if source_ts:
+                    info["aggregate_updated_at"] = int(source_ts)
+                # ★ 新鲜度取「PriceLogs 时间、快照 Epoch」里更晚的那个。
+                #   PriceLogs 是每日一点（见 fetch_one 里的注释），单靠它会误判。
                 info["updated_at"] = max(int(info.get("updated_at") or 0),
-                                         int(source_ts))
+                                         int(source_ts), int(snap_epoch))
                 _SCOUT_SOURCE[league] = info
 
             if prices:
@@ -1381,6 +1388,39 @@ def scout_probe_interval(league: str) -> dict[str, int]:
             info.update(result)
             _SCOUT_SOURCE[league] = info
     return dict(result)
+
+
+_SCOUT_EPOCH_TTL = 600
+_SCOUT_EPOCH: dict[str, tuple[float, int]] = {}
+
+
+def scout_snapshot_epoch(league: str) -> int:
+    """scout 这一轮快照的时间戳（ExchangeSnapshot.Epoch，Unix 秒）。
+
+    ★★ 为什么不能只拿 PriceLogs 的时间当新鲜度（2026-12-16 实地踩到）：
+      ByCategory 里的 PriceLogs 是**每日一点**（00:00 UTC = 北京 08:00），
+      早上 8 点刚刷完看着很新，到了 11 点就已经「3 小时没更新」——
+      于是 scout 每天下午都被 SCOUT_MAX_AGE_SECONDS 判成过期、整份停用，
+      界面只剩 ninja 一个源，而且没人知道为什么。
+      ExchangeSnapshot.Epoch 才是真正的快照时间（12:00 那轮就是 12:00）。
+    """
+    now = time.time()
+    with _SCOUT_LOCK:
+        hit = _SCOUT_EPOCH.get(league)
+        if hit and now - hit[0] < _SCOUT_EPOCH_TTL:
+            return hit[1]
+    try:
+        snap = http_json(
+            f"{SCOUT_API}/{SCOUT_REALM}/Leagues/{urllib.parse.quote(league)}"
+            f"/ExchangeSnapshot", retries=2,
+        )
+        epoch = int(snap.get("Epoch") or 0)
+    except Exception:                                        # noqa: BLE001
+        return 0
+    if epoch > 0:
+        with _SCOUT_LOCK:
+            _SCOUT_EPOCH[league] = (now, epoch)
+    return epoch
 
 
 def scout_source_info(league: str) -> dict[str, int]:
